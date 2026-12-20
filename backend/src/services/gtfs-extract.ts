@@ -14,13 +14,13 @@ import {
   writeFileSync,
   renameSync,
 } from 'fs';
-import { join, dirname, resolve } from 'path';
+import { join, dirname } from 'path';
 import { pipeline } from 'stream/promises';
 import { createInterface } from 'readline';
 import { execSync } from 'child_process';
 import { Readable } from 'stream';
 import { config } from '../config';
-import { loadRouteData, RouteData } from './gtfs-static';
+import { loadRouteData, getRouteData, getPersistedRouteDataPath, RouteData } from './gtfs-static';
 import { invalidateStopIdCache } from './stop-mapping';
 
 const LOG_PREFIX = '[gtfs-extract]';
@@ -33,8 +33,14 @@ function getTmpDir(): string {
   return join(dirname(config.dbPath), '.gtfs-tmp');
 }
 
+// Written to the data volume so refreshed data survives container rebuilds
 function getOutputPath(): string {
-  return resolve(__dirname, '../data/route.json');
+  return getPersistedRouteDataPath();
+}
+
+/** ETag of the feed the currently loaded route data was extracted from. */
+function getLoadedEtag(): string | null {
+  return getRouteData()?.metadata?.gtfsEtag ?? null;
 }
 
 // --- CSV parsing (copied from scripts/extract-gtfs.ts) ---
@@ -153,7 +159,7 @@ async function streamCsvFromZip(
 
 /**
  * HEAD-only check: has the GTFS feed changed since our last download?
- * Compares ETag from the server against the ETag stored in route.json metadata.
+ * Compares ETag from the server against the ETag of the route data currently loaded.
  */
 export async function checkGtfsFeedChanged(): Promise<{
   changed: boolean;
@@ -169,18 +175,8 @@ export async function checkGtfsFeedChanged(): Promise<{
   const etag = res.headers.get('etag') || '';
   const lastModified = res.headers.get('last-modified') || '';
 
-  // Compare against current route.json metadata
-  const outputPath = getOutputPath();
-  if (existsSync(outputPath)) {
-    try {
-      const raw = readFileSync(outputPath, 'utf-8');
-      const data = JSON.parse(raw) as RouteData;
-      if (data.metadata?.gtfsEtag === etag) {
-        return { changed: false, etag, lastModified };
-      }
-    } catch {
-      // Corrupt route.json — treat as changed
-    }
+  if (etag && getLoadedEtag() === etag) {
+    return { changed: false, etag, lastModified };
   }
 
   return { changed: true, etag, lastModified };
@@ -229,18 +225,10 @@ async function doRefresh(): Promise<boolean> {
   if (existsSync(metaPath) && existsSync(zipPath)) {
     const meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
     if (meta.etag === etag && meta.lastModified === lastModified) {
-      // Zip hasn't changed but route.json might be missing/corrupt — check
-      const outputPath = getOutputPath();
-      if (existsSync(outputPath)) {
-        try {
-          const data = JSON.parse(readFileSync(outputPath, 'utf-8')) as RouteData;
-          if (data.metadata?.gtfsEtag === etag) {
-            console.log(`${LOG_PREFIX} Feed unchanged, skipping refresh`);
-            return false;
-          }
-        } catch {
-          // Corrupt route.json, re-extract from cached zip
-        }
+      // Zip hasn't changed — skip if the loaded route data already came from it
+      if (etag && getLoadedEtag() === etag) {
+        console.log(`${LOG_PREFIX} Feed unchanged, skipping refresh`);
+        return false;
       }
       console.log(`${LOG_PREFIX} Using cached zip, re-extracting route.json...`);
     } else {
@@ -331,8 +319,12 @@ async function parseGtfsData(
 
   // Step 3: Find all trips
   console.log(`${LOG_PREFIX} Parsing trips.txt...`);
-  const tripsData = parseCsv(extractFile(zipPath, 'trips.txt', tmpDir));
-  const bus80Trips = tripsData.filter((t) => routeIds.includes(t.route_id));
+  // Streamed: trips.txt is ~70MB and loading it whole exhausts the heap on the Pi
+  const routeIdSet = new Set(routeIds);
+  const bus80Trips: Array<Record<string, string>> = [];
+  await streamCsvFromZip(zipPath, 'trips.txt', tmpDir, (row) => {
+    if (routeIdSet.has(row.route_id)) bus80Trips.push(row);
+  });
   console.log(`${LOG_PREFIX} Found ${bus80Trips.length} trips`);
 
   const tripIds = bus80Trips.map((t) => t.trip_id);
@@ -348,18 +340,17 @@ async function parseGtfsData(
 
   // Step 4: Extract shapes
   console.log(`${LOG_PREFIX} Parsing shapes.txt...`);
-  const shapesData = parseCsv(extractFile(zipPath, 'shapes.txt', tmpDir));
   const shapesWithSeq: Record<string, Array<{ lat: number; lng: number; seq: number }>> = {};
 
-  for (const row of shapesData) {
-    if (!shapeIds.has(row.shape_id)) continue;
+  await streamCsvFromZip(zipPath, 'shapes.txt', tmpDir, (row) => {
+    if (!shapeIds.has(row.shape_id)) return;
     if (!shapesWithSeq[row.shape_id]) shapesWithSeq[row.shape_id] = [];
     shapesWithSeq[row.shape_id].push({
       lat: parseFloat(row.shape_pt_lat),
       lng: parseFloat(row.shape_pt_lon),
       seq: parseInt(row.shape_pt_sequence, 10),
     });
-  }
+  });
 
   const sortedShapes: Record<string, Array<[number, number]>> = {};
   for (const [shapeId, points] of Object.entries(shapesWithSeq)) {
@@ -419,10 +410,9 @@ async function parseGtfsData(
 
   // Step 6: Get stop details
   console.log(`${LOG_PREFIX} Parsing stops.txt...`);
-  const stopsData = parseCsv(extractFile(zipPath, 'stops.txt', tmpDir));
   const stopMap: Record<string, { name: string; lat: number; lng: number }> = {};
 
-  for (const stop of stopsData) {
+  await streamCsvFromZip(zipPath, 'stops.txt', tmpDir, (stop) => {
     if (stopIdsNeeded.has(stop.stop_id)) {
       stopMap[stop.stop_id] = {
         name: stop.stop_name,
@@ -430,7 +420,7 @@ async function parseGtfsData(
         lng: parseFloat(stop.stop_lon),
       };
     }
-  }
+  });
 
   const stops: RouteData['stops'] = { route: { direction1: [], direction2: [] } };
   for (const dirKey of ['direction1', 'direction2'] as const) {

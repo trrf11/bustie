@@ -4,6 +4,9 @@ dist/
 *.db
 *.db-wal
 *.db-shm
+# Runtime-refreshed route data (lives next to the DB; bundled copy is backend/src/data)
+backend/data/route.json
+backend/data/.gtfs-tmp/
 coverage/
 .env
 
