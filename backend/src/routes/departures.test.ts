@@ -108,6 +108,33 @@ describe('GET /api/departures', () => {
     expect(res.body.stale).toBe(true);
   });
 
+  // SQLite datetime('now') format: UTC with no zone marker
+  const sqliteUtc = (msAgo: number) =>
+    new Date(Date.now() - msAgo).toISOString().replace('T', ' ').slice(0, 19);
+
+  it('treats fresh SQLite UTC timestamps as fresh in the Amsterdam timezone', async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = 'Europe/Amsterdam';
+    try {
+      vi.mocked(getCachedStop).mockReturnValue({ ...cachedStop, updated_at: sqliteUtc(30_000) });
+      vi.mocked(getAllCachedDeparturesForTpc).mockReturnValue([cachedDep1]);
+
+      const res = await request(app).get('/api/departures?direction=1');
+      expect(res.body.stale).toBe(false);
+      expect(res.body.timestamp).toMatch(/Z$/);
+    } finally {
+      process.env.TZ = prevTz;
+    }
+  });
+
+  it('marks old SQLite UTC timestamps as stale', async () => {
+    vi.mocked(getCachedStop).mockReturnValue({ ...cachedStop, updated_at: sqliteUtc(3 * 60_000) });
+    vi.mocked(getAllCachedDeparturesForTpc).mockReturnValue([cachedDep1]);
+
+    const res = await request(app).get('/api/departures?direction=1');
+    expect(res.body.stale).toBe(true);
+  });
+
   it('uses default tpc and direction when not specified', async () => {
     vi.mocked(getCachedStop).mockReturnValue(cachedStop);
     vi.mocked(getAllCachedDeparturesForTpc).mockReturnValue([cachedDep1]);
