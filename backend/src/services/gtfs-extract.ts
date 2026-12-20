@@ -331,8 +331,12 @@ async function parseGtfsData(
 
   // Step 3: Find all trips
   console.log(`${LOG_PREFIX} Parsing trips.txt...`);
-  const tripsData = parseCsv(extractFile(zipPath, 'trips.txt', tmpDir));
-  const bus80Trips = tripsData.filter((t) => routeIds.includes(t.route_id));
+  // Streamed: trips.txt is ~70MB and loading it whole exhausts the heap on the Pi
+  const routeIdSet = new Set(routeIds);
+  const bus80Trips: Array<Record<string, string>> = [];
+  await streamCsvFromZip(zipPath, 'trips.txt', tmpDir, (row) => {
+    if (routeIdSet.has(row.route_id)) bus80Trips.push(row);
+  });
   console.log(`${LOG_PREFIX} Found ${bus80Trips.length} trips`);
 
   const tripIds = bus80Trips.map((t) => t.trip_id);
@@ -348,18 +352,17 @@ async function parseGtfsData(
 
   // Step 4: Extract shapes
   console.log(`${LOG_PREFIX} Parsing shapes.txt...`);
-  const shapesData = parseCsv(extractFile(zipPath, 'shapes.txt', tmpDir));
   const shapesWithSeq: Record<string, Array<{ lat: number; lng: number; seq: number }>> = {};
 
-  for (const row of shapesData) {
-    if (!shapeIds.has(row.shape_id)) continue;
+  await streamCsvFromZip(zipPath, 'shapes.txt', tmpDir, (row) => {
+    if (!shapeIds.has(row.shape_id)) return;
     if (!shapesWithSeq[row.shape_id]) shapesWithSeq[row.shape_id] = [];
     shapesWithSeq[row.shape_id].push({
       lat: parseFloat(row.shape_pt_lat),
       lng: parseFloat(row.shape_pt_lon),
       seq: parseInt(row.shape_pt_sequence, 10),
     });
-  }
+  });
 
   const sortedShapes: Record<string, Array<[number, number]>> = {};
   for (const [shapeId, points] of Object.entries(shapesWithSeq)) {
@@ -419,10 +422,9 @@ async function parseGtfsData(
 
   // Step 6: Get stop details
   console.log(`${LOG_PREFIX} Parsing stops.txt...`);
-  const stopsData = parseCsv(extractFile(zipPath, 'stops.txt', tmpDir));
   const stopMap: Record<string, { name: string; lat: number; lng: number }> = {};
 
-  for (const stop of stopsData) {
+  await streamCsvFromZip(zipPath, 'stops.txt', tmpDir, (stop) => {
     if (stopIdsNeeded.has(stop.stop_id)) {
       stopMap[stop.stop_id] = {
         name: stop.stop_name,
@@ -430,7 +432,7 @@ async function parseGtfsData(
         lng: parseFloat(stop.stop_lon),
       };
     }
-  }
+  });
 
   const stops: RouteData['stops'] = { route: { direction1: [], direction2: [] } };
   for (const dirKey of ['direction1', 'direction2'] as const) {
