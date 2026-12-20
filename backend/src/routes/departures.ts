@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { config } from '../config';
 import { getAllCachedDeparturesForTpc, getCachedStop } from '../db';
+import { parseSqliteUtc } from '../utils/time';
 
 export const departuresRouter = Router();
 
@@ -16,9 +17,8 @@ departuresRouter.get('/', (req: Request, res: Response) => {
     const filteredDepartures = allDepartures.filter((d) => d.direction === direction);
 
     // Check staleness: data older than 2 minutes is stale
-    const stale = cachedStop
-      ? (Date.now() - new Date(cachedStop.updated_at).getTime()) > 2 * 60_000
-      : true;
+    const updatedAtMs = cachedStop ? parseSqliteUtc(cachedStop.updated_at) : NaN;
+    const stale = Number.isNaN(updatedAtMs) || Date.now() - updatedAtMs > 2 * 60_000;
 
     // Build stop info for response
     const stop = cachedStop?.stop_name
@@ -54,7 +54,7 @@ departuresRouter.get('/', (req: Request, res: Response) => {
       walkTimeMinutes: walkTime,
       departures,
       stale,
-      timestamp: cachedStop?.updated_at || new Date().toISOString(),
+      timestamp: Number.isNaN(updatedAtMs) ? new Date().toISOString() : new Date(updatedAtMs).toISOString(),
     });
   } catch (err) {
     console.error('Departures error:', err);
