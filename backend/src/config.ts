@@ -1,3 +1,7 @@
+import { dirname, join } from 'path';
+
+const dbPath = process.env.DB_PATH || './data/bus80.db';
+
 export const config = {
   port: parseInt(process.env.PORT || '3001', 10),
 
@@ -26,8 +30,9 @@ export const config = {
   stalenessThreshold: 5, // consecutive zero-vehicle polls before triggering GTFS refresh
 
   // Data paths
-  routeDataPath: './data/route.json',
-  dbPath: process.env.DB_PATH || './data/bus80.db',
+  dbPath,
+  // Runtime-refreshed route data lives next to the DB so it survives redeploys
+  routeDataPath: process.env.ROUTE_DATA_PATH || join(dirname(dbPath), 'route.json'),
 
   // User-Agent for API requests
   userAgent: 'Bus80Tracker/1.0 (community project)',

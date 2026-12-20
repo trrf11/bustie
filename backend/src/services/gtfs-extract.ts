@@ -14,13 +14,13 @@ import {
   writeFileSync,
   renameSync,
 } from 'fs';
-import { join, dirname, resolve } from 'path';
+import { join, dirname } from 'path';
 import { pipeline } from 'stream/promises';
 import { createInterface } from 'readline';
 import { execSync } from 'child_process';
 import { Readable } from 'stream';
 import { config } from '../config';
-import { loadRouteData, RouteData } from './gtfs-static';
+import { loadRouteData, getRouteData, getPersistedRouteDataPath, RouteData } from './gtfs-static';
 import { invalidateStopIdCache } from './stop-mapping';
 
 const LOG_PREFIX = '[gtfs-extract]';
@@ -33,8 +33,14 @@ function getTmpDir(): string {
   return join(dirname(config.dbPath), '.gtfs-tmp');
 }
 
+// Written to the data volume so refreshed data survives container rebuilds
 function getOutputPath(): string {
-  return resolve(__dirname, '../data/route.json');
+  return getPersistedRouteDataPath();
+}
+
+/** ETag of the feed the currently loaded route data was extracted from. */
+function getLoadedEtag(): string | null {
+  return getRouteData()?.metadata?.gtfsEtag ?? null;
 }
 
 // --- CSV parsing (copied from scripts/extract-gtfs.ts) ---
@@ -153,7 +159,7 @@ async function streamCsvFromZip(
 
 /**
  * HEAD-only check: has the GTFS feed changed since our last download?
- * Compares ETag from the server against the ETag stored in route.json metadata.
+ * Compares ETag from the server against the ETag of the route data currently loaded.
  */
 export async function checkGtfsFeedChanged(): Promise<{
   changed: boolean;
@@ -169,18 +175,8 @@ export async function checkGtfsFeedChanged(): Promise<{
   const etag = res.headers.get('etag') || '';
   const lastModified = res.headers.get('last-modified') || '';
 
-  // Compare against current route.json metadata
-  const outputPath = getOutputPath();
-  if (existsSync(outputPath)) {
-    try {
-      const raw = readFileSync(outputPath, 'utf-8');
-      const data = JSON.parse(raw) as RouteData;
-      if (data.metadata?.gtfsEtag === etag) {
-        return { changed: false, etag, lastModified };
-      }
-    } catch {
-      // Corrupt route.json — treat as changed
-    }
+  if (etag && getLoadedEtag() === etag) {
+    return { changed: false, etag, lastModified };
   }
 
   return { changed: true, etag, lastModified };
@@ -229,18 +225,10 @@ async function doRefresh(): Promise<boolean> {
   if (existsSync(metaPath) && existsSync(zipPath)) {
     const meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
     if (meta.etag === etag && meta.lastModified === lastModified) {
-      // Zip hasn't changed but route.json might be missing/corrupt — check
-      const outputPath = getOutputPath();
-      if (existsSync(outputPath)) {
-        try {
-          const data = JSON.parse(readFileSync(outputPath, 'utf-8')) as RouteData;
-          if (data.metadata?.gtfsEtag === etag) {
-            console.log(`${LOG_PREFIX} Feed unchanged, skipping refresh`);
-            return false;
-          }
-        } catch {
-          // Corrupt route.json, re-extract from cached zip
-        }
+      // Zip hasn't changed — skip if the loaded route data already came from it
+      if (etag && getLoadedEtag() === etag) {
+        console.log(`${LOG_PREFIX} Feed unchanged, skipping refresh`);
+        return false;
       }
       console.log(`${LOG_PREFIX} Using cached zip, re-extracting route.json...`);
     } else {

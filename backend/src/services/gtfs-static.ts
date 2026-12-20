@@ -1,5 +1,6 @@
 import { readFileSync, existsSync } from 'fs';
 import { resolve } from 'path';
+import { config } from '../config';
 import { polylineCumulativeDistances } from '../utils/geo';
 
 export interface StopInfo {
@@ -138,29 +139,84 @@ export function getPrimaryShapes(): { direction1: Array<[number, number]>; direc
   return result;
 }
 
-export async function loadRouteData(): Promise<void> {
-  const dataPath = resolve(__dirname, '../data/route.json');
+/** route.json baked into the image at build time (from git). */
+export function getBundledRouteDataPath(): string {
+  return resolve(__dirname, '../data/route.json');
+}
 
-  if (!existsSync(dataPath)) {
+/** route.json written by the runtime GTFS refresh, on the persistent data volume. */
+export function getPersistedRouteDataPath(): string {
+  return resolve(config.routeDataPath);
+}
+
+function readRouteFile(path: string): RouteData | null {
+  if (!existsSync(path)) return null;
+  try {
+    const data = JSON.parse(readFileSync(path, 'utf-8')) as RouteData;
+    if (!Array.isArray(data?.routeIds) || !Array.isArray(data?.tripIds)) return null;
+    return data;
+  } catch (err) {
+    console.warn(`Ignoring unreadable route data at ${path}:`, (err as Error).message);
+    return null;
+  }
+}
+
+function feedTimestamp(data: RouteData): number {
+  return Date.parse(data.metadata?.gtfsLastModified ?? '') || 0;
+}
+
+function extractTimestamp(data: RouteData): number {
+  return Date.parse(data.metadata?.extractedAt ?? '') || 0;
+}
+
+/**
+ * Pick the candidate built from the newest GTFS feed (ties broken by extraction time).
+ * Earlier candidates win exact ties.
+ */
+export function pickNewestRouteData<T extends { data: RouteData }>(candidates: T[]): T | null {
+  let best: T | null = null;
+  for (const c of candidates) {
+    if (
+      !best ||
+      feedTimestamp(c.data) > feedTimestamp(best.data) ||
+      (feedTimestamp(c.data) === feedTimestamp(best.data) &&
+        extractTimestamp(c.data) > extractTimestamp(best.data))
+    ) {
+      best = c;
+    }
+  }
+  return best;
+}
+
+/**
+ * Load route data from whichever source is newest: the runtime-refreshed copy on the
+ * data volume, or the copy bundled with the build. This way a redeploy never rolls
+ * back to older data, and freshly committed data still wins over an old volume copy.
+ */
+export async function loadRouteData(
+  paths: string[] = [getPersistedRouteDataPath(), getBundledRouteDataPath()]
+): Promise<void> {
+  const candidates = paths
+    .map((path) => ({ path, data: readRouteFile(path) }))
+    .filter((c): c is { path: string; data: RouteData } => c.data !== null);
+
+  const chosen = pickNewestRouteData(candidates);
+  if (!chosen) {
     console.warn('route.json not found. Run `npm run extract-gtfs` first.');
     console.warn('Vehicle position filtering will not work until route data is available.');
     return;
   }
 
-  const raw = readFileSync(dataPath, 'utf-8');
-  routeData = JSON.parse(raw);
+  routeData = chosen.data;
+  routeIdSet = new Set(routeData.routeIds);
+  tripIdSet = new Set(routeData.tripIds);
+  cumDistCache.clear();
 
-  if (routeData) {
-    routeIdSet = new Set(routeData.routeIds);
-    tripIdSet = new Set(routeData.tripIds);
-    cumDistCache.clear();
+  // Eagerly compute primary shape IDs so the collector can use them on first poll
+  getPrimaryShapes();
 
-    // Eagerly compute primary shape IDs so the collector can use them on first poll
-    getPrimaryShapes();
-
-    console.log(`Loaded route data (extracted: ${routeData.metadata.extractedAt})`);
-    console.log(`  Route IDs: ${routeData.routeIds.join(', ')}`);
-    console.log(`  Trip IDs: ${routeData.tripIds.length}`);
-    console.log(`  Shapes: ${Object.keys(routeData.shapes).length}`);
-  }
+  console.log(`Loaded route data from ${chosen.path} (extracted: ${routeData.metadata.extractedAt})`);
+  console.log(`  Route IDs: ${routeData.routeIds.join(', ')}`);
+  console.log(`  Trip IDs: ${routeData.tripIds.length}`);
+  console.log(`  Shapes: ${Object.keys(routeData.shapes).length}`);
 }
